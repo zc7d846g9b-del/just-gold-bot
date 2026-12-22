@@ -1,698 +1,822 @@
 import asyncio
 import json
-import logging
+import math
 import os
-import time
+import random
+from typing import Any, Dict
+
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import Command, CommandStart
+from aiogram import Bot, Dispatcher, F, Router, types
+from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
-# --- НАЛАШТУВАННЯ ---
-TOKEN = "9023564716:AAE-hiftR-hpYNKEyJXKjAmJO375P2OI7IY"
-CARD_NUMBER = "4323 3473 6231 2867"
-CARD_RAW = "4323347362312867"
+# ================= НАЛАШТУВАННЯ =================
+BOT_TOKEN = "9023564716:AAE-hiftR-hpYNKEyJXKjAmJO375P2OI7IY"
 ADMIN_ID = 6192175811
-SUPPORT_URL = "https://t.me/Terax_Garant"
-REVIEWS_URL = "https://t.me/LedsInfo"
+CARD_NUMBER = "4323347362312867"
 DB_FILE = "db.json"
 
-GOLD_PACKS = {
-    "pack_100":  {"gold": 100,  "label": "🥉 100 G"},
-    "pack_500":  {"gold": 500,  "label": "🥈 500 G"},
-    "pack_1000": {"gold": 1000, "label": "🥇 1000 G"},
-    "pack_2500": {"gold": 2500, "label": "💎 2500 G"},
-    "pack_5000": {"gold": 5000, "label": "👑 5000 G"},
-}
+DEFAULT_SUPPORT_URL = "https://t.me/Terax_Garant"
+DEFAULT_REVIEWS_URL = "https://t.me/LedsInfo"
+DEFAULT_GOLD_PRICE = 0.50  # грн за 1 голду
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(token=TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
+router = Router()
 
-# --- БАЗА ДАНИХ (JSON) ---
-def load_db() -> dict:
+
+# ================= БАЗА ДАНИХ =================
+def load_db() -> Dict[str, Any]:
+    default_data = {
+        "users": {},  # str(user_id): {"balance": float, "username": str}
+        "settings": {
+            "gold_price": DEFAULT_GOLD_PRICE,
+            "support_url": DEFAULT_SUPPORT_URL,
+            "reviews_url": DEFAULT_REVIEWS_URL,
+        },
+        "withdrawals": {},  # wd_id: {...}
+        "games": {},  # str(user_id): game_state
+    }
     if not os.path.exists(DB_FILE):
-        return {"gold_price": 0.65, "users": {}, "orders": {}}
+        save_db(default_data)
+        return default_data
     try:
         with open(DB_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            data.setdefault("gold_price", 0.65)
-            data.setdefault("users", {})
-            data.setdefault("orders", {})
-            return data
     except Exception:
-        return {"gold_price": 0.65, "users": {}, "orders": {}}
+        return default_data
+    data.setdefault("users", {})
+    data.setdefault("settings", {})
+    data["settings"].setdefault("gold_price", DEFAULT_GOLD_PRICE)
+    data["settings"].setdefault("support_url", DEFAULT_SUPPORT_URL)
+    data["settings"].setdefault("reviews_url", DEFAULT_REVIEWS_URL)
+    data.setdefault("withdrawals", {})
+    data.setdefault("games", {})
+    return data
 
-def save_db(data: dict) -> None:
+
+def save_db(data: Dict[str, Any]) -> None:
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-db = load_db()
 
-def get_price() -> float:
-    return float(db.get("gold_price", 0.65))
-
-def get_user(user_id: int, username: str | None = None) -> dict:
-    uid = str(user_id)
-    users = db["users"]
-    if uid not in users:
-        users[uid] = {
-            "username": username or "Без ніку",
-            "balance_uah": 0.0,
-            "balance_gold": 0.0,
-            "deals": 0,
-            "banned": False,
+def ensure_user(data: Dict[str, Any], user: types.User) -> Dict[str, Any]:
+    uid = str(user.id)
+    if uid not in data["users"]:
+        data["users"][uid] = {
+            "balance": 0.0,
+            "username": user.username or user.full_name or "Гравець",
         }
-        save_db(db)
-    elif username:
-        users[uid]["username"] = username
-    return users[uid]
-
-def is_banned(user_id: int) -> bool:
-    if user_id == ADMIN_ID:
-        return False
-    return bool(db["users"].get(str(user_id), {}).get("banned", False))
-
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
-
-# --- СТАНИ FSM ---
-class PaymentState(StatesGroup):
-    waiting_for_receipt = State()
-
-class AdminState(StatesGroup):
-    ban_user = State()
-    unban_user = State()
-    give_gold_id = State()
-    give_gold_amount = State()
-    take_gold_id = State()
-    take_gold_amount = State()
-    broadcast = State()
-    set_price = State()
-
-# --- КЛАВІАТУРИ ---
-def main_menu_kb(user_id: int):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="💰 Купити голду", callback_data="buy_gold")
-    kb.button(text="📤 Продати голду", callback_data="sell_gold")
-    kb.button(text="👤 Профіль", callback_data="profile")
-    kb.button(text="📊 Курс", callback_data="rate")
-    kb.button(text="⭐️ Відгуки", url=REVIEWS_URL)
-    kb.button(text="🛡 Підтримка", url=SUPPORT_URL)
-    if user_id == ADMIN_ID:
-        kb.button(text="🛠 Адмін-панель", callback_data="admin_panel")
-        kb.adjust(2, 2, 2, 1)
     else:
-        kb.adjust(2, 2, 2)
-    return kb.as_markup()
+        data["users"][uid]["username"] = user.username or user.full_name or data["users"][uid].get("username", "Гравець")
+    return data["users"][uid]
 
-def admin_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🚫 Забанити", callback_data="adm_ban")
-    kb.button(text="✅ Розбанити", callback_data="adm_unban")
-    kb.button(text="🪙 Видати голду", callback_data="adm_give_gold")
-    kb.button(text="➖ Забрати голду", callback_data="adm_take_gold")
-    kb.button(text="💸 Змінити курс", callback_data="adm_set_price")
-    kb.button(text="📣 Розсилка всім", callback_data="adm_broadcast")
-    kb.button(text="📊 Статистика", callback_data="adm_stats")
-    kb.button(text="◀️ В меню", callback_data="main_menu")
-    kb.adjust(2, 2, 2, 2)
-    return kb.as_markup()
 
-def order_review_kb(order_id: str):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Підтвердити", callback_data=f"ord_ok_{order_id}")
-    kb.button(text="❌ Відхилити", callback_data=f"ord_no_{order_id}")
-    kb.adjust(2)
-    return kb.as_markup()
+# ================= СТАНИ FSM =================
+class UserStates(StatesGroup):
+    waiting_custom_gold = State()
+    waiting_buy_receipt = State()
+    waiting_withdraw_amount = State()
+    waiting_withdraw_screen = State()
+    waiting_game_bet = State()
 
-def packs_kb():
-    price_per_g = get_price()
-    kb = InlineKeyboardBuilder()
-    for pack_id, info in GOLD_PACKS.items():
-        price = round(info["gold"] * price_per_g, 2)
-        kb.button(
-            text=f"{info['label']} — {price} грн",
-            callback_data=f"select_{pack_id}"
+
+class AdminStates(StatesGroup):
+    waiting_new_price = State()
+    waiting_support_url = State()
+    waiting_reviews_url = State()
+    waiting_give_gold_user = State()
+    waiting_give_gold_amount = State()
+
+
+# ================= КЛАВІАТУРИ =================
+def main_menu_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="💎 Купити голду"), KeyboardButton(text="💸 Вивести голду")],
+        [KeyboardButton(text="🎮 Міні-ігри"), KeyboardButton(text="👛 Баланс")],
+        [KeyboardButton(text="🛟 Підтримка"), KeyboardButton(text="⭐ Відгуки")],
+    ]
+    if is_admin:
+        rows.append([KeyboardButton(text="🛠 Адмін-меню")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def buy_gold_kb(price: float) -> InlineKeyboardMarkup:
+    packs = [100, 250, 500, 1000, 2500, 5000]
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"{p} GOLD — {round(p * price, 2)} грн",
+                callback_data=f"buy_pack:{p}",
+            )
+        ]
+        for p in packs
+    ]
+    buttons.append([InlineKeyboardButton(text="✍️ Своя кількість голди", callback_data="buy_custom")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def minigames_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💣 Мінер", callback_data="game_start:mines")],
+            [InlineKeyboardButton(text="🐔 Курочка", callback_data="game_start:chicken")],
+            [InlineKeyboardButton(text="🪜 Сходи (1 з 4)", callback_data="game_start:ladder")],
+        ]
+    )
+
+
+def admin_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💰 Змінити ціну голди", callback_data="adm_price")],
+            [InlineKeyboardButton(text="🛟 Змінити підтримку", callback_data="adm_support")],
+            [InlineKeyboardButton(text="⭐ Змінити відгуки", callback_data="adm_reviews")],
+            [InlineKeyboardButton(text="➕ Видати голду гравцю", callback_data="adm_give_gold")],
+        ]
+    )
+
+
+# ================= СТАРТ ТА ГОЛОВНЕ МЕНЮ =================
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    data = load_db()
+    user = ensure_user(data, message.from_user)
+    save_db(data)
+
+    price = data["settings"]["gold_price"]
+    await message.answer(
+        f"👋 Вітаємо в <b>JUST GOLD</b>!\n\n"
+        f"💰 Актуальна ціна: <b>{price} грн</b> за 1 GOLD\n"
+        f"👛 Ваш баланс: <b>{round(user['balance'], 2)} GOLD</b>\n\n"
+        f"Обирайте дію в меню нижче:",
+        reply_markup=main_menu_kb(message.from_user.id == ADMIN_ID),
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "👛 Баланс")
+async def show_balance(message: Message) -> None:
+    data = load_db()
+    user = ensure_user(data, message.from_user)
+    save_db(data)
+    await message.answer(
+        f"👛 Ваш баланс: <b>{round(user['balance'], 2)} GOLD</b>\n"
+        f"💰 Ціна за 1 GOLD: <b>{data['settings']['gold_price']} грн</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "🛟 Підтримка")
+async def show_support(message: Message) -> None:
+    data = load_db()
+    url = data["settings"]["support_url"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Написати в підтримку", url=url)]])
+    await message.answer("🛟 Зв’язок із підтримкою:", reply_markup=kb)
+
+
+@router.message(F.text == "⭐ Відгуки")
+async def show_reviews(message: Message) -> None:
+    data = load_db()
+    url = data["settings"]["reviews_url"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Переглянути відгуки", url=url)]])
+    await message.answer("⭐ Наші відгуки:", reply_markup=kb)
+
+
+# ================= КУПІВЛЯ ГОЛДИ =================
+@router.message(F.text == "💎 Купити голду")
+async def buy_menu(message: Message) -> None:
+    data = load_db()
+    ensure_user(data, message.from_user)
+    save_db(data)
+    price = data["settings"]["gold_price"]
+    await message.answer(
+        f"💎 Оберіть пакет або введіть свою кількість голди.\n"
+        f"Актуальна ціна: <b>{price} грн / GOLD</b>",
+        reply_markup=buy_gold_kb(price),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "buy_custom")
+async def buy_custom_start(call: CallbackQuery, state: FSMContext) -> None:
+    data = load_db()
+    price = data["settings"]["gold_price"]
+    await state.set_state(UserStates.waiting_custom_gold)
+    await call.message.answer(
+        f"✍️ Введіть кількість голди, яку хочете купити (ціна: <b>{price} грн / GOLD</b>):",
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@router.message(UserStates.waiting_custom_gold)
+async def buy_custom_amount(message: Message, state: FSMContext) -> None:
+    try:
+        gold = float(message.text.replace(",", "."))
+        if gold <= 0:
+            raise ValueError
+    except Exception:
+        await message.answer("❌ Введіть коректне число більше 0.")
+        return
+
+    data = load_db()
+    price = data["settings"]["gold_price"]
+    total = round(gold * price, 2)
+    await state.update_data(buy_gold=gold, buy_total=total)
+    await state.set_state(UserStates.waiting_buy_receipt)
+    await message.answer(
+        f"💳 До оплати: <b>{total} грн</b> за <b>{gold} GOLD</b>\n"
+        f"Картка: <code>{CARD_NUMBER}</code>\n\n"
+        f"Після оплати надішліть сюди скріншот квитанції.",
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("buy_pack:"))
+async def buy_pack(call: CallbackQuery, state: FSMContext) -> None:
+    gold = float(call.data.split(":")[1])
+    data = load_db()
+    price = data["settings"]["gold_price"]
+    total = round(gold * price, 2)
+    await state.update_data(buy_gold=gold, buy_total=total)
+    await state.set_state(UserStates.waiting_buy_receipt)
+    await call.message.answer(
+        f"💳 До оплати: <b>{total} грн</b> за <b>{gold} GOLD</b>\n"
+        f"Картка: <code>{CARD_NUMBER}</code>\n\n"
+        f"Надішліть скріншот оплати в цей чат.",
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@router.message(UserStates.waiting_buy_receipt)
+async def receive_buy_receipt(message: Message, state: FSMContext, bot: Bot) -> None:
+    st = await state.get_data()
+    gold = st.get("buy_gold", 0)
+    total = st.get("buy_total", 0)
+    uid = message.from_user.id
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Зарахувати голду",
+                    callback_data=f"approve_buy:{uid}:{gold}",
+                )
+            ]
+        ]
+    )
+    text = (
+        f"📥 <b>Нова заявка на купівлю</b>\n"
+        f"Гравець: @{message.from_user.username or 'без_юзернейму'} (<code>{uid}</code>)\n"
+        f"Кількість: <b>{gold} GOLD</b>\n"
+        f"Сума: <b>{total} грн</b>"
+    )
+    if message.photo:
+        await bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=text, reply_markup=kb, parse_mode="HTML")
+    else:
+        await bot.send_message(ADMIN_ID, text + f"\nПовідомлення: {message.text}", reply_markup=kb, parse_mode="HTML")
+
+    await state.clear()
+    await message.answer("✅ Скріншот надіслано адміністратору. Очікуйте зарахування.")
+
+
+@router.callback_query(F.data.startswith("approve_buy:"))
+async def approve_buy(call: CallbackQuery, bot: Bot) -> None:
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Немає доступу", show_alert=True)
+        return
+    _, uid_s, gold_s = call.data.split(":")
+    gold = float(gold_s)
+    data = load_db()
+    if uid_s not in data["users"]:
+        data["users"][uid_s] = {"balance": 0.0, "username": "Гравець"}
+    data["users"][uid_s]["balance"] = round(data["users"][uid_s]["balance"] + gold, 2)
+    save_db(data)
+
+    await bot.send_message(int(uid_s), f"🎉 На ваш баланс зараховано <b>{gold} GOLD</b>!", parse_mode="HTML")
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.answer("Зараховано!")
+
+
+# ================= ВИВЕДЕННЯ ГОЛДИ (+20%) =================
+@router.message(F.text == "💸 Вивести голду")
+async def withdraw_start(message: Message, state: FSMContext) -> None:
+    data = load_db()
+    user = ensure_user(data, message.from_user)
+    save_db(data)
+    await state.set_state(UserStates.waiting_withdraw_amount)
+    await message.answer(
+        f"💸 Яку кількість голди ви хочете вивести?\n"
+        f"Ваш баланс: <b>{round(user['balance'], 2)} GOLD</b>\n"
+        f"Комісія ринку/виводу: <b>+20%</b> до суми виставлення.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(UserStates.waiting_withdraw_amount)
+async def withdraw_amount(message: Message, state: FSMContext, bot: Bot) -> None:
+    try:
+        amount = float(message.text.replace(",", "."))
+        if amount <= 0:
+            raise ValueError
+    except Exception:
+        await message.answer("❌ Введіть коректну суму голди.")
+        return
+
+    data = load_db()
+    user = ensure_user(data, message.from_user)
+    if user["balance"] < amount:
+        await message.answer(
+            f"❌ Недостатньо голди на балансі. Доступно: <b>{round(user['balance'], 2)} GOLD</b>.",
+            parse_mode="HTML",
         )
-    kb.button(text="◀️ Назад в меню", callback_data="main_menu")
-    kb.adjust(1)
-    return kb.as_markup()
-
-def back_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="◀️ Назад в меню", callback_data="main_menu")
-    return kb.as_markup()
-
-def admin_cancel_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="◀️ В адмін-панель", callback_data="admin_panel")
-    return kb.as_markup()
-
-def cancel_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="❌ Скасувати", callback_data="main_menu")
-    return kb.as_markup()
-
-# --- ПЕРЕВІРКА БАНУ ---
-@dp.message.outer_middleware()
-async def ban_message_middleware(handler, event, data):
-    if isinstance(event, types.Message) and event.from_user and is_banned(event.from_user.id):
-        await event.answer("🚫 Ви заблоковані в боті **JUST GOLD**.", parse_mode="Markdown")
-        return
-    return await handler(event, data)
-
-@dp.callback_query.outer_middleware()
-async def ban_callback_middleware(handler, event, data):
-    if isinstance(event, types.CallbackQuery) and event.from_user and is_banned(event.from_user.id):
-        await event.answer("🚫 Ви заблоковані в боті JUST GOLD.", show_alert=True)
-        return
-    return await handler(event, data)
-
-# --- КОРИСТУВАЦЬКІ ОБРОБНИКИ ---
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message, state: FSMContext):
-    await state.clear()
-    get_user(message.from_user.id, message.from_user.username)
-    save_db(db)
-    price = get_price()
-    text = (
-        "👋 **Ласкаво просимо до JUST GOLD!**\n\n"
-        "Тут ти можеш швидко та безпечно купити або продати голду за найкращим курсом.\n\n"
-        f"💸 **Актуальний курс:** `1G = {price} грн`\n"
-        "Оберіть потрібний розділ нижче 👇"
-    )
-    await message.answer(text, reply_markup=main_menu_kb(message.from_user.id), parse_mode="Markdown")
-
-@dp.callback_query(F.data == "main_menu")
-async def cb_main_menu(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    price = get_price()
-    text = (
-        "🏠 **Головне меню JUST GOLD**\n\n"
-        f"💸 **Актуальний курс:** `1G = {price} грн`\n"
-        "Оберіть дію:"
-    )
-    await callback.message.edit_text(text, reply_markup=main_menu_kb(callback.from_user.id), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data == "profile")
-async def cb_profile(callback: types.CallbackQuery):
-    user = get_user(callback.from_user.id, callback.from_user.username)
-    text = (
-        "👤 **Твій профіль**\n\n"
-        f"🆔 ID: `{callback.from_user.id}`\n"
-        f"💵 Баланс: `{user['balance_uah']} грн`\n"
-        f"🪙 Голда: `{user['balance_gold']} G`\n"
-        f"🤝 Угод: `{user['deals']}`"
-    )
-    await callback.message.edit_text(text, reply_markup=back_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data == "rate")
-async def cb_rate(callback: types.CallbackQuery):
-    price = get_price()
-    sell_price = round(price * 0.85, 2)
-    text = (
-        "📊 **Актуальний курс JUST GOLD**\n\n"
-        f"• Купівля у нас: **1G = {price} грн**\n"
-        f"• Продаж нам: **1G = {sell_price} грн**\n\n"
-        "💡 *Оплата приймається на банківську картку.*"
-    )
-    await callback.message.edit_text(text, reply_markup=back_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data == "buy_gold")
-async def cb_buy_gold(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    price = get_price()
-    text = (
-        "🛒 **Оберіть карточку (пакет голди):**\n\n"
-        f"Актуальний курс: `1G = {price} грн`\n"
-        "Натисніть на потрібну кількість нижче 👇"
-    )
-    await callback.message.edit_text(text, reply_markup=packs_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data.startswith("select_pack_"))
-async def cb_select_pack(callback: types.CallbackQuery):
-    pack_id = callback.data.replace("select_", "")
-    pack = GOLD_PACKS.get(pack_id)
-    if not pack:
-        await callback.answer("Пакет не знайдено", show_alert=True)
         return
 
-    total_uah = round(pack["gold"] * get_price(), 2)
-    text = (
-        f"🧾 **Оформлення замовлення: {pack['label']}**\n\n"
-        f"💵 До оплати: **`{total_uah} грн`**\n\n"
-        f"💳 **Реквізити для оплати (натисни, щоб скопіювати):**\n"
-        f"`{CARD_RAW}`\n"
-        f"*(Формат: {CARD_NUMBER})*\n\n"
-        "📌 **Інструкція:**\n"
-        "1. Перекажіть точну суму на вказану картку.\n"
-        "2. Натисніть кнопку **«✅ Я оплатив»** нижче.\n"
-        "3. Надішліть скриншот чека прямо сюди в чат."
-    )
-
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Я оплатив", callback_data=f"paid_{pack_id}")
-    kb.button(text="◀️ Обрати іншу карточку", callback_data="buy_gold")
-    kb.adjust(1)
-
-    await callback.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data.startswith("paid_pack_"))
-async def cb_paid(callback: types.CallbackQuery, state: FSMContext):
-    pack_id = callback.data.replace("paid_", "")
-    pack = GOLD_PACKS.get(pack_id)
-    if not pack:
-        await callback.answer("Пакет не знайдено", show_alert=True)
-        return
-
-    total_uah = round(pack["gold"] * get_price(), 2)
-    await state.set_state(PaymentState.waiting_for_receipt)
-    await state.update_data(
-        pack_label=pack["label"],
-        total_uah=total_uah,
-        amount_gold=pack["gold"]
-    )
-
-    text = (
-        "📤 **Надішліть чек про оплату**\n\n"
-        f"• Пакет: **{pack['label']}**\n"
-        f"• Сума: **`{total_uah} грн`**\n\n"
-        "Відправте **фото (скриншот)** або **файл (PDF)** квитанції у чат 👇"
-    )
-    await callback.message.edit_text(text, reply_markup=cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.message(PaymentState.waiting_for_receipt, F.photo | F.document)
-async def handle_receipt(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    pack_label = data.get("pack_label", "Невідомий пакет")
-    total_uah = float(data.get("total_uah", 0))
-    amount_gold = float(data.get("amount_gold", 0))
-    user_id = message.from_user.id
-    username = f"@{message.from_user.username}" if message.from_user.username else "Без юзернейму"
-
-    order_id = str(int(time.time() * 1000))
-    db["orders"][order_id] = {
-        "user_id": user_id,
-        "username": username,
-        "pack_label": pack_label,
-        "gold": amount_gold,
-        "uah": total_uah,
+    market_price = math.ceil(amount * 1.20)
+    wd_id = f"wd_{message.from_user.id}_{random.randint(1000, 9999)}"
+    data["withdrawals"][wd_id] = {
+        "user_id": message.from_user.id,
+        "username": message.from_user.username or message.from_user.full_name,
+        "amount": amount,
+        "market_price": market_price,
         "status": "pending",
     }
-    save_db(db)
-
-    caption_admin = (
-        f"🧾 **НОВИЙ ЧЕК #{order_id}**\n\n"
-        f"👤 Покупець: {username}\n"
-        f"🆔 ID: `{user_id}`\n"
-        f"📦 Пакет: **{pack_label}**\n"
-        f"🪙 До нарахування: **`{amount_gold} G`**\n"
-        f"💵 Сума: **`{total_uah} грн`**\n"
-        f"💳 Картка: `{CARD_RAW}`"
-    )
-
-    try:
-        if message.photo:
-            await bot.send_photo(
-                ADMIN_ID,
-                message.photo[-1].file_id,
-                caption=caption_admin,
-                reply_markup=order_review_kb(order_id),
-                parse_mode="Markdown"
-            )
-        elif message.document:
-            await bot.send_document(
-                ADMIN_ID,
-                message.document.file_id,
-                caption=caption_admin,
-                reply_markup=order_review_kb(order_id),
-                parse_mode="Markdown"
-            )
-    except Exception as e:
-        logging.error(f"Помилка відправки чека адміну: {e}")
-
+    save_db(data)
     await state.clear()
+
     await message.answer(
-        "✅ **Дякуємо! Чек отримано.**\n\n"
-        f"Замовлення `#{order_id}` передано адміністратору на перевірку. "
-        "Щойно оплату підтвердять — голда автоматично прийде на твій баланс!",
-        reply_markup=main_menu_kb(user_id),
-        parse_mode="Markdown"
+        f"🔫 Виставте <b>будь-який USP</b> за <b>{market_price} GOLD</b> "
+        f"(ваша сума {amount} + 20% комісії).\n\n"
+        f"Заявку передано адміністратору. Очікуйте підтвердження.",
+        parse_mode="HTML",
     )
 
-@dp.message(PaymentState.waiting_for_receipt)
-async def handle_wrong_receipt(message: types.Message):
+    adm_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Голда на акаунті", callback_data=f"wd_ready:{wd_id}")]
+        ]
+    )
+    await bot.send_message(
+        ADMIN_ID,
+        f"📤 <b>Заявка на вивід #{wd_id}</b>\n"
+        f"Гравець: @{message.from_user.username or 'без_юзернейму'} (<code>{message.from_user.id}</code>)\n"
+        f"Списати з балансу: <b>{amount} GOLD</b>\n"
+        f"Виставити USP за: <b>{market_price} GOLD</b> (+20%)",
+        reply_markup=adm_kb,
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("wd_ready:"))
+async def wd_gold_on_account(call: CallbackQuery, bot: Bot) -> None:
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Немає доступу", show_alert=True)
+        return
+
+    wd_id = call.data.split(":", 1)[1]
+    data = load_db()
+    wd = data["withdrawals"].get(wd_id)
+    if not wd:
+        await call.answer("Заявку не знайдено", show_alert=True)
+        return
+
+    wd["status"] = "waiting_screen"
+    save_db(data)
+
+    uid = wd["user_id"]
+    market_price = wd["market_price"]
+    await bot.send_message(
+        uid,
+        f"✅ Голда на акаунті! Виставте <b>будь-який USP</b> за <b>{market_price} GOLD</b> "
+        f"та надішліть сюди <b>скріншот</b>, що скин виставлено.",
+        parse_mode="HTML",
+    )
+    # Зберігаємо активну заявку для скріншоту користувача
+    data["games"][f"wd_wait_{uid}"] = wd_id
+    save_db(data)
+
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.answer("Клієнту надіслано повідомлення!")
+
+
+@router.message(F.photo)
+async def handle_user_photo_withdraw(message: Message, bot: Bot) -> None:
+    uid = message.from_user.id
+    data = load_db()
+    wd_id = data["games"].get(f"wd_wait_{uid}")
+    if not wd_id or wd_id not in data["withdrawals"]:
+        return
+
+    wd = data["withdrawals"][wd_id]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💸 Списати голду з балансу",
+                    callback_data=f"wd_deduct:{wd_id}",
+                )
+            ]
+        ]
+    )
+    await bot.send_photo(
+        ADMIN_ID,
+        message.photo[-1].file_id,
+        caption=(
+            f"🖼 <b>Скріншот виставленого скіна ({wd_id})</b>\n"
+            f"Гравець: <code>{uid}</code>\n"
+            f"Сума до списання: <b>{wd['amount']} GOLD</b>\n"
+            f"Ціна USP: <b>{wd['market_price']} GOLD</b>"
+        ),
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await message.answer("📸 Скріншот відправлено адміністратору. Очікуйте списання голди.")
+
+
+@router.callback_query(F.data.startswith("wd_deduct:"))
+async def wd_deduct_balance(call: CallbackQuery, bot: Bot) -> None:
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Немає доступу", show_alert=True)
+        return
+
+    wd_id = call.data.split(":", 1)[1]
+    data = load_db()
+    wd = data["withdrawals"].get(wd_id)
+    if not wd or wd.get("status") == "done":
+        await call.answer("Вже оброблено", show_alert=True)
+        return
+
+    uid_s = str(wd["user_id"])
+    amount = float(wd["amount"])
+    user = data["users"].get(uid_s, {"balance": 0.0})
+    user["balance"] = max(0.0, round(user["balance"] - amount, 2))
+    data["users"][uid_s] = user
+    wd["status"] = "done"
+    data["games"].pop(f"wd_wait_{wd['user_id']}", None)
+    save_db(data)
+
+    await bot.send_message(
+        wd["user_id"],
+        f"✅ Скин перевірено! З вашого балансу списано <b>{amount} GOLD</b>. Дякуємо за угоду!",
+        parse_mode="HTML",
+    )
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.answer("Голду списано!")
+
+
+# ================= МІНІ-ІГРИ =================
+@router.message(F.text == "🎮 Міні-ігри")
+async def minigames_menu(message: Message) -> None:
     await message.answer(
-        "⚠️ Надішліть саме **фото (скриншот)** або **файл (PDF)** чека.",
-        reply_markup=cancel_kb(),
-        parse_mode="Markdown"
+        "🎮 <b>Міні-ігри JUST GOLD</b>\n\n"
+        "• <b>Мінер</b> — відкривайте безпечні клітинки\n"
+        "• <b>Курочка</b> — перебігайте дорогу, щоб не збила машина\n"
+        "• <b>Сходи</b> — оберіть точні сходи з 4",
+        reply_markup=minigames_kb(),
+        parse_mode="HTML",
     )
 
-@dp.callback_query(F.data == "sell_gold")
-async def cb_sell_gold(callback: types.CallbackQuery):
-    sell_rate = round(get_price() * 0.85, 2)
-    text = (
-        "📤 **Продаж голди**\n\n"
-        f"Ми скупляємо за курсом: `1G = {sell_rate} грн`\n"
-        "Виплати на картку (Monobank / Приват24).\n\n"
-        "Щоб продати голду, напишіть менеджеру кількість та банк 👇"
-    )
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✍️ Продати голду", url=SUPPORT_URL)
-    kb.button(text="◀️ Назад в меню", callback_data="main_menu")
-    kb.adjust(1)
-    await callback.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode="Markdown")
-    await callback.answer()
 
-# --- ПІДТВЕРДЖЕННЯ / ВІДХИЛЕННЯ ЧЕКА АДМІНОМ ---
-@dp.callback_query(F.data.startswith("ord_ok_"))
-async def cb_order_confirm(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Немає доступу", show_alert=True)
-        return
+@router.callback_query(F.data.startswith("game_start:"))
+async def game_start(call: CallbackQuery, state: FSMContext) -> None:
+    game_type = call.data.split(":")[1]
+    await state.update_data(game_type=game_type)
+    await state.set_state(UserStates.waiting_game_bet)
+    await call.message.answer("🎲 Введіть ставку в <b>GOLD</b> (наприклад, <code>20</code>):", parse_mode="HTML")
+    await call.answer()
 
-    order_id = callback.data.replace("ord_ok_", "")
-    order = db["orders"].get(order_id)
-    if not order:
-        await callback.answer("Замовлення не знайдено", show_alert=True)
-        return
-    if order["status"] != "pending":
-        await callback.answer("Це замовлення вже оброблено!", show_alert=True)
-        return
 
-    order["status"] = "confirmed"
-    user_id = int(order["user_id"])
-    gold = float(order["gold"])
-    user = get_user(user_id)
-    user["balance_gold"] = round(float(user.get("balance_gold", 0)) + gold, 2)
-    user["deals"] = int(user.get("deals", 0)) + 1
-    save_db(db)
-
-    new_caption = (callback.message.caption or "") + f"\n\n✅ **ПІДТВЕРДЖЕНО!** Нараховано `{gold} G`."
-    await callback.message.edit_caption(caption=new_caption, reply_markup=None, parse_mode="Markdown")
-    await callback.answer(f"Нараховано {gold} G!", show_alert=True)
-
+@router.message(UserStates.waiting_game_bet)
+async def game_bet_received(message: Message, state: FSMContext) -> None:
     try:
-        await bot.send_message(
-            user_id,
-            "🎉 **Оплату підтверджено!**\n\n"
-            f"На ваш баланс у **JUST GOLD** автоматично нараховано **`{gold} G`**.\n"
-            f"💰 Ваш поточний баланс: **`{user['balance_gold']} G`**",
-            reply_markup=main_menu_kb(user_id),
-            parse_mode="Markdown"
-        )
+        bet = float(message.text.replace(",", "."))
+        if bet <= 0:
+            raise ValueError
     except Exception:
-        pass
-
-@dp.callback_query(F.data.startswith("ord_no_"))
-async def cb_order_reject(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Немає доступу", show_alert=True)
+        await message.answer("❌ Введіть коректну ставку.")
         return
 
-    order_id = callback.data.replace("ord_no_", "")
-    order = db["orders"].get(order_id)
-    if not order:
-        await callback.answer("Замовлення не знайдено", show_alert=True)
-        return
-    if order["status"] != "pending":
-        await callback.answer("Це замовлення вже оброблено!", show_alert=True)
+    data = load_db()
+    user = ensure_user(data, message.from_user)
+    if user["balance"] < bet:
+        await message.answer(f"❌ Недостатньо балансу. У вас: <b>{round(user['balance'], 2)} GOLD</b>.", parse_mode="HTML")
         return
 
-    order["status"] = "rejected"
-    user_id = int(order["user_id"])
-    save_db(db)
-
-    new_caption = (callback.message.caption or "") + "\n\n❌ **ВІДХИЛЕНО!**"
-    await callback.message.edit_caption(caption=new_caption, reply_markup=None, parse_mode="Markdown")
-    await callback.answer("Замовлення відхилено.", show_alert=True)
-
-    try:
-        await bot.send_message(
-            user_id,
-            f"❌ **Замовлення `#{order_id}` відхилено.**\n\n"
-            "Оплату не вдалося підтвердити. Якщо виникла помилка — зверніться у підтримку 👇",
-            reply_markup=main_menu_kb(user_id),
-            parse_mode="Markdown"
-        )
-    except Exception:
-        pass
-
-# --- АДМІН-ПАНЕЛЬ ---
-async def render_admin_panel(target: types.Message | types.CallbackQuery, state: FSMContext):
+    user["balance"] = round(user["balance"] - bet, 2)
+    st = await state.get_data()
+    game_type = st.get("game_type", "mines")
     await state.clear()
-    text = (
-        "🛠 **Адмін-панель JUST GOLD**\n\n"
-        f"💸 Поточний курс: **`1G = {get_price()} грн`**\n"
-        f"👥 Користувачів у базі: **`{len(db['users'])}`**\n\n"
-        "Оберіть дію:"
+
+    uid_s = str(message.from_user.id)
+    if game_type == "mines":
+        bombs = set(random.sample(range(9), 2))
+        data["games"][uid_s] = {"type": "mines", "bet": bet, "bombs": list(bombs), "opened": [], "mult": 1.0}
+        save_db(data)
+        await message.answer("💣 <b>Мінер</b> почався! Оберіть клітинку:", reply_markup=mines_kb([], bet), parse_mode="HTML")
+
+    elif game_type == "chicken":
+        # 3 кроки, на кожному кроці є шанс, що зіб'є машина (35%)
+        data["games"][uid_s] = {"type": "chicken", "bet": bet, "step": 0, "mult": 1.0}
+        save_db(data)
+        await message.answer(
+            f"🐔 <b>Курочка</b> вийшла на дорогу! Ставка: <b>{bet} GOLD</b>",
+            reply_markup=chicken_kb(0, bet),
+            parse_mode="HTML",
+        )
+
+    elif game_type == "ladder":
+        correct = random.randint(1, 4)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"🪜 {i}", callback_data=f"ladder_pick:{i}:{bet}:{correct}")
+                    for i in range(1, 5)
+                ]
+            ]
+        )
+        save_db(data)
+        await message.answer(
+            f"🪜 <b>Сходи</b>: оберіть точні сходи з 4! Виграш: <b>{round(bet * 2.5, 2)} GOLD</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+
+
+def mines_kb(opened: list[int], bet: float) -> InlineKeyboardMarkup:
+    rows = []
+    for r in range(3):
+        row = []
+        for c in range(3):
+            idx = r * 3 + c
+            label = "💎" if idx in opened else "⬜"
+            row.append(InlineKeyboardButton(text=label, callback_data=f"mine_open:{idx}"))
+        rows.append(row)
+    if opened:
+        win = round(bet * (1 + 0.35 * len(opened)), 2)
+        rows.append([InlineKeyboardButton(text=f"💰 Забрати {win} GOLD", callback_data="mine_take")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("mine_open:"))
+async def mine_open(call: CallbackQuery) -> None:
+    idx = int(call.data.split(":")[1])
+    data = load_db()
+    uid_s = str(call.from_user.id)
+    g = data["games"].get(uid_s)
+    if not g or g.get("type") != "mines":
+        await call.answer("Гра не активна", show_alert=True)
+        return
+    if idx in g["bombs"]:
+        data["games"].pop(uid_s, None)
+        save_db(data)
+        await call.message.edit_text(f"💥 БУМ! Ви натрапили на міну і втратили <b>{g['bet']} GOLD</b>.", parse_mode="HTML")
+        return
+    if idx not in g["opened"]:
+        g["opened"].append(idx)
+        save_db(data)
+    await call.message.edit_reply_markup(reply_markup=mines_kb(g["opened"], g["bet"]))
+    await call.answer("Безпечно!")
+
+
+@router.callback_query(F.data == "mine_take")
+async def mine_take(call: CallbackQuery) -> None:
+    data = load_db()
+    uid_s = str(call.from_user.id)
+    g = data["games"].pop(uid_s, None)
+    if not g or g.get("type") != "mines":
+        await call.answer("Гра не активна", show_alert=True)
+        return
+    win = round(g["bet"] * (1 + 0.35 * len(g["opened"])), 2)
+    data["users"][uid_s]["balance"] = round(data["users"][uid_s]["balance"] + win, 2)
+    save_db(data)
+    await call.message.edit_text(f"🎉 Ви забрали <b>{win} GOLD</b> у Мінері!", parse_mode="HTML")
+
+
+def chicken_kb(step: int, bet: float) -> InlineKeyboardMarkup:
+    mult = round(1 + 0.45 * (step + 1), 2)
+    rows = [[InlineKeyboardButton(text=f"➡️ Крок {step + 1} (x{mult})", callback_data="chicken_step")]]
+    if step > 0:
+        win = round(bet * round(1 + 0.45 * step, 2), 2)
+        rows.append([InlineKeyboardButton(text=f"💰 Забрати {win} GOLD", callback_data="chicken_take")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "chicken_step")
+async def chicken_step(call: CallbackQuery) -> None:
+    data = load_db()
+    uid_s = str(call.from_user.id)
+    g = data["games"].get(uid_s)
+    if not g or g.get("type") != "chicken":
+        await call.answer("Гра не активна", show_alert=True)
+        return
+
+    if random.random() < 0.35:
+        data["games"].pop(uid_s, None)
+        save_db(data)
+        await call.message.edit_text(f"🚗 Курочку збила машина! Ви втратили <b>{g['bet']} GOLD</b>.", parse_mode="HTML")
+        return
+
+    g["step"] += 1
+    save_db(data)
+    await call.message.edit_text(
+        f"🐔 Курочка пройшла ряд {g['step']}! Поточний множник: <b>x{round(1 + 0.45 * g['step'], 2)}</b>",
+        reply_markup=chicken_kb(g["step"], g["bet"]),
+        parse_mode="HTML",
     )
-    if isinstance(target, types.CallbackQuery):
-        await target.message.edit_text(text, reply_markup=admin_kb(), parse_mode="Markdown")
-        await target.answer()
+
+
+@router.callback_query(F.data == "chicken_take")
+async def chicken_take(call: CallbackQuery) -> None:
+    data = load_db()
+    uid_s = str(call.from_user.id)
+    g = data["games"].pop(uid_s, None)
+    if not g or g.get("type") != "chicken":
+        await call.answer("Гра не активна", show_alert=True)
+        return
+    win = round(g["bet"] * round(1 + 0.45 * g["step"], 2), 2)
+    data["users"][uid_s]["balance"] = round(data["users"][uid_s]["balance"] + win, 2)
+    save_db(data)
+    await call.message.edit_text(f"🎉 Курочка вижила! Виграш: <b>{win} GOLD</b>", parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("ladder_pick:"))
+async def ladder_pick(call: CallbackQuery) -> None:
+    _, pick_s, bet_s, correct_s = call.data.split(":")
+    pick, correct, bet = int(pick_s), int(correct_s), float(bet_s)
+    data = load_db()
+    uid_s = str(call.from_user.id)
+    if pick == correct:
+        win = round(bet * 2.5, 2)
+        data["users"][uid_s]["balance"] = round(data["users"][uid_s]["balance"] + win, 2)
+        save_db(data)
+        await call.message.edit_text(f"🪜 Точно! Правильні сходи №{correct}. Виграш: <b>{win} GOLD</b>", parse_mode="HTML")
     else:
-        await target.answer(text, reply_markup=admin_kb(), parse_mode="Markdown")
+        save_db(data)
+        await call.message.edit_text(f"❌ Не ті сходи! Правильні були №{correct}. Втрачено <b>{bet} GOLD</b>.", parse_mode="HTML")
 
-@dp.message(Command("admin"))
-async def cmd_admin(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    await render_admin_panel(message, state)
 
-@dp.callback_query(F.data == "admin_panel")
-async def cb_admin_panel(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Немає доступу", show_alert=True)
+# ================= АДМІН-МЕНЮ =================
+@router.message(F.text == "🛠 Адмін-меню")
+async def admin_menu(message: Message) -> None:
+    if message.from_user.id != ADMIN_ID:
         return
-    await render_admin_panel(callback, state)
-
-@dp.callback_query(F.data == "adm_stats")
-async def cb_adm_stats(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        return
-    users = db["users"]
-    banned_count = sum(1 for u in users.values() if u.get("banned"))
-    total_gold = round(sum(float(u.get("balance_gold", 0)) for u in users.values()), 2)
-    text = (
-        "📊 **Статистика бота**\n\n"
-        f"• Всього користувачів: **{len(users)}**\n"
-        f"• Забанено: **{banned_count}**\n"
-        f"• Сумарно голди на балансах: **{total_gold} G**\n"
-        f"• Поточний курс: **{get_price()} грн / 1G**"
-    )
-    await callback.message.edit_text(text, reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.callback_query(F.data == "adm_ban")
-async def cb_adm_ban(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.ban_user)
-    await callback.message.edit_text("🚫 Введіть **ID гравця**, якого потрібно забанити:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.message(AdminState.ban_user)
-async def process_ban(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    uid = message.text.strip()
-    if not uid.isdigit():
-        await message.answer("⚠️ ID має бути числом. Спробуйте ще раз:", reply_markup=admin_cancel_kb())
-        return
-    user = get_user(int(uid))
-    user["banned"] = True
-    save_db(db)
-    await state.clear()
-    await message.answer(f"🚫 Гравець `{uid}` забанений.", reply_markup=admin_kb(), parse_mode="Markdown")
-
-@dp.callback_query(F.data == "adm_unban")
-async def cb_adm_unban(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.unban_user)
-    await callback.message.edit_text("✅ Введіть **ID гравця**, якого потрібно розбанити:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.message(AdminState.unban_user)
-async def process_unban(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
-    uid = message.text.strip()
-    if not uid.isdigit():
-        await message.answer("⚠️ ID має бути числом. Спробуйте ще раз:", reply_markup=admin_cancel_kb())
-        return
-    user = get_user(int(uid))
-    user["banned"] = False
-    save_db(db)
-    await state.clear()
-    await message.answer(f"✅ Гравець `{uid}` розбанений.", reply_markup=admin_kb(), parse_mode="Markdown")
-
-@dp.callback_query(F.data == "adm_give_gold")
-async def cb_adm_give_gold(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.give_gold_id)
-    await callback.message.edit_text("🪙 Введіть **ID гравця**, якому видати голду:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.message(AdminState.give_gold_id)
-async def process_give_gold_id(message: types.Message, state: FSMContext):
-    uid = message.text.strip()
-    if not uid.isdigit():
-        await message.answer("⚠️ ID має бути числом.", reply_markup=admin_cancel_kb())
-        return
-    await state.update_data(target_uid=uid)
-    await state.set_state(AdminState.give_gold_amount)
-    await message.answer(f"Введіть кількість голди для видачі гравцю `{uid}`:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-
-@dp.message(AdminState.give_gold_amount)
-async def process_give_gold_amount(message: types.Message, state: FSMContext):
-    try:
-        amount = float(message.text.replace(",", ".").strip())
-        if amount <= 0:
-            raise ValueError
-    except ValueError:
-        await message.answer("⚠️ Введіть додатне число.", reply_markup=admin_cancel_kb())
-        return
-    data = await state.get_data()
-    uid = data["target_uid"]
-    user = get_user(int(uid))
-    user["balance_gold"] = round(float(user.get("balance_gold", 0)) + amount, 2)
-    save_db(db)
-    await state.clear()
-    try:
-        await bot.send_message(int(uid), f"🪙 Вам нараховано **{amount} G** на баланс у **JUST GOLD**!", parse_mode="Markdown")
-    except Exception:
-        pass
+    data = load_db()
+    s = data["settings"]
     await message.answer(
-        f"✅ Видано **{amount} G** гравцю `{uid}`. Новий баланс: **{user['balance_gold']} G**.",
-        reply_markup=admin_kb(),
-        parse_mode="Markdown"
+        f"🛠 <b>Адмін-меню</b>\n"
+        f"Ціна голди: <b>{s['gold_price']} грн</b>\n"
+        f"Підтримка: {s['support_url']}\n"
+        f"Відгуки: {s['reviews_url']}",
+        reply_markup=admin_menu_kb(),
+        parse_mode="HTML",
     )
 
-@dp.callback_query(F.data == "adm_take_gold")
-async def cb_adm_take_gold(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.take_gold_id)
-    await callback.message.edit_text("➖ Введіть **ID гравця**, у якого забрати голду:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
 
-@dp.message(AdminState.take_gold_id)
-async def process_take_gold_id(message: types.Message, state: FSMContext):
-    uid = message.text.strip()
-    if not uid.isdigit():
-        await message.answer("⚠️ ID має бути числом.", reply_markup=admin_cancel_kb())
+@router.callback_query(F.data == "adm_price")
+async def adm_price(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id != ADMIN_ID:
         return
-    await state.update_data(target_uid=uid)
-    await state.set_state(AdminState.take_gold_amount)
-    await message.answer(f"Введіть кількість голди для списання у гравця `{uid}`:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
+    await state.set_state(AdminStates.waiting_new_price)
+    await call.message.answer("💰 Введіть нову ціну за 1 GOLD (наприклад, <code>0.55</code>):", parse_mode="HTML")
+    await call.answer()
 
-@dp.message(AdminState.take_gold_amount)
-async def process_take_gold_amount(message: types.Message, state: FSMContext):
+
+@router.message(AdminStates.waiting_new_price)
+async def adm_price_save(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
     try:
-        amount = float(message.text.replace(",", ".").strip())
-        if amount <= 0:
-            raise ValueError
-    except ValueError:
-        await message.answer("⚠️ Введіть додатне число.", reply_markup=admin_cancel_kb())
-        return
-    data = await state.get_data()
-    uid = data["target_uid"]
-    user = get_user(int(uid))
-    current = float(user.get("balance_gold", 0))
-    user["balance_gold"] = round(max(0.0, current - amount), 2)
-    save_db(db)
-    await state.clear()
-    await message.answer(
-        f"✅ Списано **{amount} G** у гравця `{uid}`. Новий баланс: **{user['balance_gold']} G**.",
-        reply_markup=admin_kb(),
-        parse_mode="Markdown"
-    )
-
-@dp.callback_query(F.data == "adm_set_price")
-async def cb_adm_set_price(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.set_price)
-    await callback.message.edit_text(
-        f"💸 Поточний курс: **`{get_price()}` грн за 1G**\nВведіть новий курс (наприклад, `0.70`):",
-        reply_markup=admin_cancel_kb(),
-        parse_mode="Markdown"
-    )
-    await callback.answer()
-
-@dp.message(AdminState.set_price)
-async def process_set_price(message: types.Message, state: FSMContext):
-    try:
-        new_price = float(message.text.replace(",", ".").strip())
+        new_price = float(message.text.replace(",", "."))
         if new_price <= 0:
             raise ValueError
-    except ValueError:
-        await message.answer("⚠️ Введіть коректне число (наприклад, `0.70`).", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
+    except Exception:
+        await message.answer("❌ Невірна ціна.")
         return
-    db["gold_price"] = round(new_price, 4)
-    save_db(db)
+
+    data = load_db()
+    data["settings"]["gold_price"] = new_price
+    save_db(data)
     await state.clear()
-    await message.answer(f"✅ Новий курс встановлено: **`1G = {get_price()} грн`**.", reply_markup=admin_kb(), parse_mode="Markdown")
 
-@dp.callback_query(F.data == "adm_broadcast")
-async def cb_adm_broadcast(callback: types.CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        return
-    await state.set_state(AdminState.broadcast)
-    await callback.message.edit_text("📣 Напишіть повідомлення, яке отримають усі користувачі бота:", reply_markup=admin_cancel_kb(), parse_mode="Markdown")
-    await callback.answer()
-
-@dp.message(AdminState.broadcast)
-async def process_broadcast(message: types.Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return
     sent = 0
-    failed = 0
-    for uid_str, u_data in db["users"].items():
-        if u_data.get("banned"):
-            continue
+    for uid_s in list(data["users"].keys()):
         try:
-            await bot.copy_message(chat_id=int(uid_str), from_chat_id=message.chat.id, message_id=message.message_id)
+            await bot.send_message(
+                int(uid_s),
+                f"📢 <b>Оновлено ціну голди!</b>\nАктуальна ціна: <b>{new_price} грн</b> за 1 GOLD.",
+                parse_mode="HTML",
+            )
             sent += 1
-            await asyncio.sleep(0.05)
         except Exception:
-            failed += 1
+            pass
+    await message.answer(f"✅ Нову ціну <b>{new_price} грн</b> збережено та розіслано {sent} гравцям.", parse_mode="HTML")
+
+
+@router.callback_query(F.data == "adm_support")
+async def adm_support(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_support_url)
+    await call.message.answer("🛟 Введіть нове посилання на підтримку (https://t.me/...):")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_support_url)
+async def adm_support_save(message: Message, state: FSMContext) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = load_db()
+    data["settings"]["support_url"] = message.text.strip()
+    save_db(data)
     await state.clear()
-    await message.answer(
-        f"📣 Розсилку завершено!\n✅ Доставлено: **{sent}**\n❌ Помилок/заблоковано: **{failed}**",
-        reply_markup=admin_kb(),
-        parse_mode="Markdown"
-    )
+    await message.answer("✅ Посилання на підтримку оновлено.")
 
-# --- ВЕБ-СЕРВЕР ДЛЯ 24/7 НА RENDER ---
-async def handle_ping(request):
-    return web.Response(text="JUST GOLD Bot is alive!")
 
-async def start_web_server():
+@router.callback_query(F.data == "adm_reviews")
+async def adm_reviews(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_reviews_url)
+    await call.message.answer("⭐ Введіть нове посилання на відгуки (https://t.me/...):")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_reviews_url)
+async def adm_reviews_save(message: Message, state: FSMContext) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = load_db()
+    data["settings"]["reviews_url"] = message.text.strip()
+    save_db(data)
+    await state.clear()
+    await message.answer("✅ Посилання на відгуки оновлено.")
+
+
+@router.callback_query(F.data == "adm_give_gold")
+async def adm_give_gold(call: CallbackQuery, state: FSMContext) -> None:
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_give_gold_user)
+    await call.message.answer("👤 Введіть Telegram ID гравця:")
+    await call.answer()
+
+
+@router.message(AdminStates.waiting_give_gold_user)
+async def adm_give_gold_user(message: Message, state: FSMContext) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.update_data(target_uid=message.text.strip())
+    await state.set_state(AdminStates.waiting_give_gold_amount)
+    await message.answer("💎 Скільки GOLD видати?")
+
+
+@router.message(AdminStates.waiting_give_gold_amount)
+async def adm_give_gold_amount(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    st = await state.get_data()
+    uid_s = st["target_uid"]
+    amount = float(message.text.replace(",", "."))
+    data = load_db()
+    if uid_s not in data["users"]:
+        data["users"][uid_s] = {"balance": 0.0, "username": "Гравець"}
+    data["users"][uid_s]["balance"] = round(data["users"][uid_s]["balance"] + amount, 2)
+    save_db(data)
+    await state.clear()
+    await bot.send_message(int(uid_s), f"🎁 Вам нараховано <b>{amount} GOLD</b>!", parse_mode="HTML")
+    await message.answer("✅ Голду видано.")
+
+
+# ================= ВЕБ-СЕРВЕР ДЛЯ RENDER / UPTIMEROBOT =================
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
+
+
+async def main() -> None:
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
+
     app = web.Application()
-    app.router.add_get("/", handle_ping)
+    app.router.add_get("/", health_handler)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 8080))
+    port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
-async def main():
-    await start_web_server()
-    print("Бот JUST GOLD та веб-сервер запущено 24/7!")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
